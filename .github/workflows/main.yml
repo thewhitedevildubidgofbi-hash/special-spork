@@ -1,0 +1,217 @@
+name: Windows RDP Learning Environment updated
+
+on:
+  workflow_dispatch:
+    inputs:
+      runtime_hours:
+        description: 'Runtime in hours (max 6)'
+        required: false
+        default: '6'
+        type: choice
+        options:
+          - '1'
+          - '2'
+          - '3'
+          - '4'
+          - '5'
+          - '6'
+
+jobs:
+  setup-rdp:
+    runs-on: windows-latest
+    timeout-minutes: 360
+    
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+        continue-on-error: true
+
+      # --- NETWORK SETUP ---
+      - name: Install Tailscale
+        continue-on-error: true
+        run: |
+          Write-Host "=== Installing Tailscale ===" -ForegroundColor Cyan
+          $tailscaleUrl = "https://pkgs.tailscale.com/stable/tailscale-setup-latest.exe"
+          $installerPath = "$env:TEMP\tailscale-setup.exe"
+          Invoke-WebRequest -Uri $tailscaleUrl -OutFile $installerPath -UseBasicParsing
+          Start-Process -FilePath $installerPath -ArgumentList "/quiet", "/norestart" -Wait
+          Start-Sleep -Seconds 10
+          Write-Host "[OK] Tailscale installed successfully" -ForegroundColor Green
+        shell: powershell
+
+      - name: Connect to Tailscale Network
+        continue-on-error: true
+        env:
+          TAILSCALE_AUTHKEY: ${{ secrets.TAILSCALE_AUTHKEY }}
+        run: |
+          Write-Host "=== Connecting to Tailscale Network ===" -ForegroundColor Cyan
+          $tailscalePath = "C:\Program Files\Tailscale\tailscale.exe"
+          & $tailscalePath up --authkey="$env:TAILSCALE_AUTHKEY" --hostname="github-runner-rdp"
+          Start-Sleep -Seconds 5
+          $tailscaleIP = & $tailscalePath ip -4
+          echo "TAILSCALE_IP=$tailscaleIP" >> $env:GITHUB_ENV
+          Write-Host "Tailscale IP: $tailscaleIP" -ForegroundColor Green
+        shell: powershell
+
+      # --- FILE PREPARATION ---
+      - name: Configure Rclone (Downloader)
+        continue-on-error: true
+        env:
+          RCLONE_CONF: ${{ secrets.RCLONE_CONF }}
+        run: |
+          Write-Host "=== Configuring Rclone ===" -ForegroundColor Cyan
+          Invoke-WebRequest -Uri "https://downloads.rclone.org/rclone-current-windows-amd64.zip" -OutFile "$env:TEMP\rclone.zip" -UseBasicParsing
+          Expand-Archive -Path "$env:TEMP\rclone.zip" -DestinationPath "$env:TEMP\rclone-temp" -Force
+          $extractedFolder = (Get-ChildItem "$env:TEMP\rclone-temp" | Select-Object -First 1).FullName
+          New-Item -Path "C:\rclone" -ItemType Directory -Force | Out-Null
+          Copy-Item -Path "$extractedFolder\rclone.exe" -Destination "C:\rclone\rclone.exe" -Force
+          
+          $rcloneConfigDir = "$env:APPDATA\rclone"
+          New-Item -Path $rcloneConfigDir -ItemType Directory -Force | Out-Null
+          $configContent = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String($env:RCLONE_CONF))
+          $configContent | Out-File -FilePath "$rcloneConfigDir\rclone.conf" -Encoding utf8 -Force
+        shell: powershell
+
+      - name: "Download Files (Desktop & D: Drive)"
+        continue-on-error: true
+        run: |
+          Write-Host "=== Downloading Files from Drive ===" -ForegroundColor Cyan
+          
+          # 1. DOWNLOAD INSTALLERS TO DESKTOP
+          $DesktopPath = "$env:USERPROFILE\Desktop"
+          $RaiDriveSource = "gdrive2:RaiDrive_Mount.msi" 
+          $VMwareSource   = "gdrive2:VMware-workstation.exe"
+          
+          Write-Host "Downloading RaiDrive..."
+          C:\rclone\rclone.exe copy $RaiDriveSource $DesktopPath -P
+          
+          Write-Host "Downloading VMware..."
+          C:\rclone\rclone.exe copy $VMwareSource $DesktopPath -P
+          
+          # 2. DOWNLOAD "WINDOWS" FOLDER TO D: DRIVE
+          Write-Host "--------------------------------------"
+          Write-Host "Downloading 'windows' folder to D:\Windows..." -ForegroundColor Yellow
+          
+          $WinSource = "gdrive2:Windows"
+          $WinDest   = "D:\windows"
+          
+          # Check if D: exists (usually it does on GitHub Runners)
+          if (Test-Path "D:\") {
+              C:\rclone\rclone.exe copy $WinSource $WinDest -P --transfers=16
+              Write-Host "[OK] Folder downloaded to D:\windows" -ForegroundColor Green
+          } else {
+              Write-Host "[WARNING] D: Drive not found! Downloading to C:\windows_folder instead." -ForegroundColor Red
+              C:\rclone\rclone.exe copy $WinSource "C:\windows_folder" -P
+          }
+          
+          Write-Host "[OK] All downloads complete" -ForegroundColor Green
+        shell: powershell
+
+      - name: Configure Chrome (Shortcut & Association)
+        continue-on-error: true
+        run: |
+          Write-Host "=== Setting up Google Chrome ===" -ForegroundColor Cyan
+          $TargetFile = "C:\Program Files\Google\Chrome\Application\chrome.exe"
+          $ShortcutFile = "$env:USERPROFILE\Desktop\Google Chrome.lnk"
+          $WScriptShell = New-Object -ComObject WScript.Shell
+          $Shortcut = $WScriptShell.CreateShortcut($ShortcutFile)
+          $Shortcut.TargetPath = $TargetFile
+          $Shortcut.Save()
+          cmd /c "ftype ChromeHTML=""$TargetFile"" -- ""%1"""
+          cmd /c "assoc .html=ChromeHTML"
+        shell: powershell
+
+      # --- INSTALLATION PHASE 1 (Pre-Login) ---
+      - name: Install VMware (Phase 1)
+        continue-on-error: true
+        run: |
+          Write-Host "=== Installing VMware Workstation (Silent) ===" -ForegroundColor Cyan
+          $VMwarePath = "$env:USERPROFILE\Desktop\VMware-workstation.exe"
+          
+          if (Test-Path $VMwarePath) {
+              # VMware Silent Args: /s (silent), /v (pass args to msi), /qn (no UI), suppress reboot
+              $args = '/s /v"/qn EULAS_AGREED=1 REBOOT=ReallySuppress"'
+              
+              $proc = Start-Process -FilePath $VMwarePath -ArgumentList $args -Wait -PassThru
+              
+              if ($proc.ExitCode -eq 0 -or $proc.ExitCode -eq 3010) { 
+                  Write-Host "[OK] VMware Installed Successfully" -ForegroundColor Green 
+              } else { 
+                  Write-Host "[ERROR] VMware exited with code $($proc.ExitCode)" -ForegroundColor Red 
+              }
+          } else {
+              Write-Host "[ERROR] VMware installer not found on Desktop!" -ForegroundColor Red
+          }
+        shell: powershell
+
+      # --- ACCESS SETUP ---
+      - name: Enable RDP
+        continue-on-error: true
+        run: |
+          Write-Host "=== Enabling RDP Access ===" -ForegroundColor Cyan
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name "fDenyTSConnections" -Value 0
+          Enable-NetFirewallRule -DisplayGroup "Remote Desktop"
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name "UserAuthentication" -Value 0
+        shell: powershell
+
+      - name: Set RDP Password and Display Connection Info
+        continue-on-error: true
+        run: |
+          Write-Host "=== Setting Up RDP Credentials ===" -ForegroundColor Cyan
+          $password = "Pass@124421sg"
+          $username = $env:USERNAME
+          net user $username $password
+          
+          Write-Host ""
+          Write-Host "====================================================" -ForegroundColor Magenta
+          Write-Host "        RDP CONNECTION INFORMATION" -ForegroundColor Magenta
+          Write-Host "====================================================" -ForegroundColor Magenta
+          Write-Host "  IP Address:  $env:TAILSCALE_IP" -ForegroundColor Cyan
+          Write-Host "  Username:    $username" -ForegroundColor Cyan
+          Write-Host "  Password:    $password" -ForegroundColor Cyan
+          Write-Host "----------------------------------------------------" -ForegroundColor Magenta
+          Write-Host "  STATUS:       VMware is INSTALLED." -ForegroundColor Green
+          Write-Host "               Windows folder is on D: DRIVE." -ForegroundColor Green
+          Write-Host "               RaiDrive will install NOW (Phase 2)." -ForegroundColor Yellow
+          Write-Host "====================================================" -ForegroundColor Magenta
+          Write-Host ""
+        shell: powershell
+
+      # --- INSTALLATION PHASE 2 (Post-Login) ---
+      - name: Install RaiDrive (Phase 2)
+        continue-on-error: true
+        run: |
+          Write-Host "=== Installing RaiDrive (Silent) ===" -ForegroundColor Cyan
+          $RaiDrivePath = "$env:USERPROFILE\Desktop\RaiDrive_Mount.msi"
+          
+          if (Test-Path $RaiDrivePath) {
+              # MSI Silent Args: /i <file> /qn (quiet no UI) /norestart
+              $proc = Start-Process "msiexec.exe" -ArgumentList "/i `"$RaiDrivePath`" /qn /norestart" -Wait -PassThru
+              
+              if ($proc.ExitCode -eq 0) { 
+                  Write-Host "[OK] RaiDrive Installed Successfully" -ForegroundColor Green 
+              } else { 
+                  Write-Host "[WARNING] RaiDrive exit code: $($proc.ExitCode). Check screen for prompts." -ForegroundColor Yellow 
+              }
+          } else {
+              Write-Host "[ERROR] RaiDrive installer not found on Desktop!" -ForegroundColor Red
+          }
+        shell: powershell
+
+      # --- LOOP ---
+      - name: Keep Alive
+        continue-on-error: true
+        run: |
+          Write-Host "Monitoring for shutdown signal (C:\close.txt)..." -ForegroundColor Cyan
+          $startTime = Get-Date
+          $maxHours = [int]"${{ github.event.inputs.runtime_hours || '6' }}"
+          $maxMinutes = $maxHours * 60
+          while ($true) {
+              if (Test-Path "C:\close.txt") { break }
+              $elapsed = (Get-Date) - $startTime
+              $minutesElapsed = [int]$elapsed.TotalMinutes
+              if (($maxMinutes - $minutesElapsed) -le 0) { break }
+              if ($minutesElapsed % 5 -eq 0) { Write-Host "Running... $minutesElapsed min elapsed" }
+              Start-Sleep -Seconds 30
+          }
+        shell: powershell
